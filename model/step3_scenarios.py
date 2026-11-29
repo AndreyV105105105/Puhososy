@@ -47,7 +47,7 @@ def setup():
     coords = {c: (ap.loc[c, "lat"], ap.loc[c, "lon"]) for c in ap.index}
     km = {(i, j): dist_km(*coords[i], *coords[j]) for i in cities for j in cities if i < j}
     m = ap["масса"]
-    vk = lambda p: vakhta_coef if (p[0] in P["vakhta_cities"] or p[1] in P["vakhta_cities"]) else 0.0
+    vk = lambda p: ch.pair_shift(*p)
     demand = {p: scale * math.exp(ln_k + a * math.log(m[p[0]] * m[p[1]]) - theta * math.log(k) + vk(p))
               for p, k in km.items()}
     top = sorted(demand, key=demand.get, reverse=True)[:P["direct_candidates_top"]]
@@ -160,6 +160,8 @@ def evaluate(net, M, case, detail=False, cache=None, changed=None):
     """Пересчитать всю сеть: пассажиры Red Wings, деньги, время пассажиров, доступность городов.
     Ускорение: если известен результат по парам для прошлой сети (cache) и изменился один рейс (changed),
     пересчитываем только пары, где участвует один из его городов, — остальные не меняются."""
+    if M.get("rival_mult"):
+        net = rival_scaled(net, M)               # летние частоты конкурентов на курортных парах (проверка)
     hub = net.get("hub")
     if cache is None or changed is None:
         pr = {p: pair_eval(p[0], p[1], net, M, case) for p in M["demand"]}
@@ -318,6 +320,140 @@ def greedy(net0, M, mode, n_aircraft, case):
     for x in log[:k]:
         x["принят"] = True
     return history[k][0], log
+
+
+# ---------------- два сезона (P["seasons"]; используется в step7_seasons.py) ----------------
+SEASON_SUM_KEYS = ("пассажиров", "перевозок", "выручка", "затраты", "субсидии", "прибыль", "блок_часы",
+                   "перегоны_бч", "база_хаба", "пасс_часы", "через_Москву")
+
+
+def summer_ratio(p):
+    """Во сколько раз недельный спрос летом выше зимнего для пары (1 для некурортных пар)."""
+    r = P["resort_summer_ratio"]
+    return max([r[c] for c in p if c in r] or [1.0])
+
+
+def season_models(M):
+    """Два набора данных модели: лето и зима. Спрос в M["demand"] годовой; для каждого сезона пишем
+    «годовой эквивалент» недельного спроса сезона (недельный × 52), чтобы evaluate() считала как обычно,
+    а потом умножаем результат на долю сезона в году. Годовой спрос пары сохраняется:
+    summer_weeks × D_лето + (52 − summer_weeks) × D_зима = годовой."""
+    ws = P["summer_weeks"]
+    ww = 52 - ws
+    out = []
+    for name, weeks, summer in (("лето", ws, True), ("зима", ww, False)):
+        Ms = dict(M)
+        dem = {}
+        for p, D in M["demand"].items():
+            r = summer_ratio(p)
+            week_winter = D / (ws * r + ww)
+            dem[p] = 52 * (week_winter * r if summer else week_winter)
+        Ms["demand"] = dem
+        share = P.get("summer_rival_share", 0.0)
+        if summer and share:
+            Ms["rival_mult"] = {p: 1 + share * (summer_ratio(p) - 1) for p in M["km"] if summer_ratio(p) > 1}
+            if P.get("summer_rival_moscow"):
+                Ms["rival_mult_mow"] = {c: 1 + share * (r - 1) for c, r in P["resort_summer_ratio"].items()}
+        out.append((name, Ms, weeks / 52))
+    return out
+
+
+def rival_scaled(net, M):
+    """Копия сети, где рейсы других авиакомпаний (не WZ) умножены на M["rival_mult"][пара],
+    а рейсы в Москву — на M["rival_mult_mow"][город]. Рейсы Red Wings и хаб не меняются."""
+    mult, mow = M["rival_mult"], M.get("rival_mult_mow", {})
+    direct = dict(net["direct"])
+    for p, k in mult.items():
+        if p in direct:
+            direct[p] = {c: (f if c == "WZ" else f * k) for c, f in direct[p].items()}
+    to_mow = {c: f * mow.get(c, 1.0) for c, f in net["to_moscow"].items()} if mow else net["to_moscow"]
+    return dict(net, direct=direct, to_moscow=to_mow)
+
+
+def combine_seasons(res, nets, SM):
+    """Год = сумма сезонов. База хаба — постоянный расход: если хаб работает хотя бы в одном сезоне,
+    платим её за весь год."""
+    tot = {k: sum(res[s][k] * w for s, _, w in SM) for k in SEASON_SUM_KEYS}
+    active = [w for s, _, w in SM if nets[s].get("hub") and nets[s]["hub"].get("active")]
+    if active:
+        extra = P["hub_base_fixed_rub_year"] * (1 - sum(active))
+        tot["затраты"] += extra
+        tot["база_хаба"] += extra
+        tot["прибыль"] -= extra
+    return tot
+
+
+def idle_cost(nets, M, bh0):
+    """Плата за простой (проверка, P["idle_cost_rub_month"]): борта, занятые летом, но не занятые зимой,
+    x месяцы зимы x ставка. bh0 — блок-часы базовой сети (от неё считаем занятые борта). 0, если ставка 0."""
+    rate = P.get("idle_cost_rub_month", 0)
+    if not rate:
+        return 0.0
+    b = {s: (block_hours(nets[s], M) - bh0) / BH_PER_AIRCRAFT for s in ("лето", "зима")}
+    return rate * max(0.0, b["лето"] - max(b["зима"], 0.0)) * (52 - P["summer_weeks"]) / 52 * 12
+
+
+def evaluate_seasons(nets, SM, case):
+    res = {s: evaluate(nets[s], Ms, case) for s, Ms, _ in SM}
+    return combine_seasons(res, nets, SM), res
+
+
+def greedy_seasons(net0, M, mode, n_aircraft, case):
+    """Как greedy(), но ход — (сезон, пара, уровень частоты). Флот общий: в каждом сезоне блок-часы новых
+    рейсов (в пересчёте на год) не больше N × налёт × 365, т.е. в каждый день сезона летает не больше N бортов.
+    Выбор — по прибыли за год на реальный блок-час хода. Возвращает {сезон: сеть}, журнал, сезоны модели."""
+    SM = season_models(M)
+    budget = n_aircraft * BH_PER_AIRCRAFT
+    bh0 = block_hours(net0, M)
+    nets = {s: net0 for s, _, _ in SM}
+    res = {s: evaluate(net0, Ms, case) for s, Ms, _ in SM}
+    tot = combine_seasons(res, nets, SM)
+    obj = tot["прибыль"] - idle_cost(nets, M, bh0)      # без платы за простой = прибыль, как раньше
+    history = [(dict(nets), obj)]
+    log = []
+    rnd = P.get("greedy_random")
+    rng = np.random.default_rng(rnd["seed"]) if rnd else None
+    eps = P.get("greedy_tie_eps", 0.0)             # равные ходы (разница < eps) — по названию, а не по ошибке округления
+    while True:
+        best = None
+        cands = []                                    # все ходы шага (только для случайного варианта)
+        for s, Ms, w in SM:
+            net = nets[s]
+            bh_now = block_hours(net, Ms)
+            moves = candidate_moves(net, Ms, mode)
+            if rng is not None:
+                moves = [moves[i] for i in rng.permutation(len(moves))]
+            for mv in moves:
+                cand = apply(net, mv)
+                bh = block_hours(cand, Ms)
+                if bh - bh0 > budget:
+                    continue
+                opens_hub = mv[0] == "спица" and not net["hub"].get("active")
+                r = evaluate(cand, Ms, case, cache=None if opens_hub else res[s]["_pairs"], changed=mv[1])
+                nn = dict(nets); nn[s] = cand
+                rr = dict(res); rr[s] = r
+                t = combine_seasons(rr, nn, SM)
+                o = t["прибыль"] - idle_cost(nn, M, bh0)
+                gain = (o - obj) / max((bh - bh_now) * w, 1)
+                if rng is not None:
+                    cands.append((gain, s, mv, nn, rr, t, o))
+                if best is None or gain > best[0] + eps * max(1.0, abs(best[0])) or (
+                        eps and abs(gain - best[0]) <= eps * max(1.0, abs(best[0])) and (s, mv) < best[1:3]):
+                    best = (gain, s, mv, nn, rr, t, o)
+        if best is None:
+            break
+        if rng is not None:                           # случайный ход из почти лучших
+            near = [c for c in cands if c[0] >= best[0] - rnd["tol"] * abs(best[0])]
+            best = near[int(rng.integers(len(near)))]
+        gain, s, mv, nets, res, tot, obj = best
+        history.append((dict(nets), obj))
+        log.append(dict(сезон=s, ход=mv[0], пара=f"{mv[1][0]}-{mv[1][1]}", рейсов_нед=mv[2],
+                        прибыль_на_блок_час=round(gain), прибыль_сети_млрд=round(tot["прибыль"] / 1e9, 3),
+                        самолётов_занято=round((block_hours(nets[s], M) - bh0) / BH_PER_AIRCRAFT, 2)))
+    k = int(np.argmax([h[1] for h in history]))
+    for i, x in enumerate(log):
+        x["принят"] = i < k
+    return history[k][0], log, SM
 
 
 # ---------------- запуск ----------------
